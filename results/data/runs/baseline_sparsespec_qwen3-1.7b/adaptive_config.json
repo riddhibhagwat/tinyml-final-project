@@ -1,0 +1,20 @@
+{
+  "rollout": "fixed",
+  "segment_tokens": 512,
+  "entropy_tau": null,
+  "policy": null,
+  "knob_paths": {
+    "k": [
+      "_job_args.spec_stride"
+    ],
+    "sparsity": [
+      "_job_args.budget_ratio"
+    ],
+    "enable": [],
+    "entropy_tau": [
+      "_job_args.entropy_tau"
+    ]
+  },
+  "engine_spec_stride": 8,
+  "async_cpu": true
+}

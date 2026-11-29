@@ -1,0 +1,282 @@
+diff --git a/serve/model/model.py b/serve/model/model.py
+index 2a37f94..44a89d9 100644
+--- a/serve/model/model.py
++++ b/serve/model/model.py
+@@ -66,7 +66,12 @@ class KVPool:
+         )
+ 
+         # NOTE(Yilong): This could be super slow on certain machines.
+-        self._MAX_CPU_CAPACITY = math.ceil(self.capacity * 1.5)
++        # [patch: host KV ratio] pinned host pool for offloading = ratio x GPU pool (upstream 1.5).
++        # Pinning ~70 GB takes >15 min / OOMs under a 128G job; set SPARSESPEC_HOST_KV_RATIO lower
++        # for runs that never offload (e.g. calibration with B capped to fit the GPU pool).
++        self._MAX_CPU_CAPACITY = math.ceil(
++            self.capacity * float(os.environ.get("SPARSESPEC_HOST_KV_RATIO", "1.5"))
++        )
+         self._free_cpu = array.array("i", range(self._MAX_CPU_CAPACITY))
+         self._physical_mem_cpu = torch.empty(
+             (
+diff --git a/serve/scheduler/spec_scheduler.py b/serve/scheduler/spec_scheduler.py
+index 6a6b711..bf466c2 100644
+--- a/serve/scheduler/spec_scheduler.py
++++ b/serve/scheduler/spec_scheduler.py
+@@ -48,6 +48,122 @@ class SpecScheduler(BaseScheduler):
+         assert self.spec_stride + 1 <= RejectionSampler.MAX_SPEC_LEN
+         self.rejection_sampler = RejectionSampler()
+ 
++        # [patch: in-call k switching] Optional `spec_policy(n_live, mean_ctx) -> k | (k, budget_ratio)`,
++        # (a 1-argument `spec_policy(n_live)` also works) consulted before every
++        # forward pass with the number of unfinished requests in this run() (submitted - finished).
++        # Lowering k makes drafting requests verify at the new length; k=0 moves each request to
++        # plain full-attention decoding (NORMAL) at its next draft boundary, keeping its KV pointer.
++        # k > 0 again later re-enters drafting from NORMAL (cold start: one full-KV draft round).
++        # A new decision is applied only after it has been requested `spec_policy_dwell` passes in a
++        # row (no flapping at table boundaries). k never exceeds the construction-time stride, which
++        # sizes the rejection/verify buffers. A new budget_ratio takes effect at each request's next
++        # KV selection (after its next verify) and is clamped to PillarAttn's draft-KV buffers.
++        # `spec_switch_log`: optional list; gets (time, n_live, old_k, new_k, old_budget, new_budget) per change.
++        self._max_spec_stride = max(
++            self.spec_stride, getattr(self.spec_cache_class, "MAX_SPEC_STRIDE", 1) - 1
++        )
++        self.spec_policy = kwargs.get("spec_policy", None)
++        self.spec_switch_log = kwargs.get("spec_switch_log", None)
++        # `spec_live_log`: optional list; gets (time.perf_counter(), n_live, k) whenever n_live changes
++        self.spec_live_log = kwargs.get("spec_live_log", None)
++        self.spec_policy_dwell = int(kwargs.get("spec_policy_dwell", 8) or 1)
++        self._want = None
++        self._want_n = 0
++        self._last_n_live = None
++        self._n_total = 0
++        self._n_done = 0
++
++    def run(self, pending_requests: List[Request]) -> List[Request]:
++        # [patch: in-call k switching] live count = submitted - finished. Admission is gradual
++        # (chunked prefill), so active + offloaded undercounts at the start of a call.
++        self._n_total = len(pending_requests)
++        self._n_done = 0
++        return super().run(pending_requests)
++
++    def _policy_decision(self, n_live: int):
++        ctx = (
++            sum(r.len_kv_cache for r in self.active_requests) / len(self.active_requests)
++            if self.active_requests
++            else 0.0
++        )
++        try:
++            out = self.spec_policy(n_live, ctx)
++        except TypeError:
++            out = self.spec_policy(n_live)
++        k, budget = out if isinstance(out, tuple) else (out, None)
++        return max(0, min(int(k), self._max_spec_stride)), budget
++
++    def _safe_budget(self, budget: float) -> float:
++        """Largest budget_ratio <= `budget` that keeps every drafting request under PillarAttn's
++        per-request (MAX_LEN_SELECTED_KV_CACHE) and total (MAX_TOTAL_DRAFT_KV_LEN) buffers, with
++        headroom for the contexts to grow ~1k tokens before the next check."""
++        cls = self.spec_cache_class
++        per_max = getattr(cls, "MAX_LEN_SELECTED_KV_CACHE", 6144) - 64
++        tot_max = int(0.85 * getattr(cls, "MAX_TOTAL_DRAFT_KV_LEN", 128 * 1024))
++        lens = [r.len_kv_cache + 1024 for r in self.active_requests] or [1024]
++        floor = self.spec_cache_args.get("num_min_budget", 128)
++        b = min(budget, per_max / max(lens))
++        while b > 0.005 and sum(max(floor, b * L) for L in lens) > tot_max:
++            b *= 0.8
++        return b
++
++    def _cold_start_room(self):
++        """Draft-KV tokens still free for NORMAL->DRAFT cold starts in the next pass (None = no limit).
++
++        A cold-started request drafts over its full KV until its first verify, and every pass the
++        drafting requests' loaded KV (selected + recent) must fit MAX_TOTAL_DRAFT_KV_LEN (only an
++        assert upstream, stripped under -O). Without a policy, behaviour is upstream's."""
++        if self.spec_policy is None:
++            return None
++        cap = 0.85 * getattr(self.spec_cache_class, "MAX_TOTAL_DRAFT_KV_LEN", 128 * 1024)
++        b = self.spec_cache_args.get("budget_ratio") or 0.05
++        floor = self.spec_cache_args.get("num_min_budget", 128)
++        used = 0
++        for r in self.active_requests:
++            if r.status == Request.ReqExecType.NORMAL:
++                continue
++            ptr = r.kv_cache_ptr
++            if r.status == Request.ReqExecType.DRAFT and hasattr(ptr, "len_loading_indices"):
++                used += ptr.len_loading_indices + self._max_spec_stride + 1
++            else:  # VERIFY / STALL: next round loads its selected budget
++                used += max(floor, b * r.len_kv_cache) + self._max_spec_stride + 1
++        return cap - used
++
++    def _apply_spec_policy(self) -> None:
++        if self.spec_policy is None and self.spec_live_log is None:
++            return
++        import time as _time
++
++        n_live = self._n_total - self._n_done
++        if self.spec_live_log is not None and n_live != self._last_n_live:
++            self.spec_live_log.append((_time.perf_counter(), n_live, self.spec_stride))
++        self._last_n_live = n_live
++        if self.spec_policy is None or n_live == 0:
++            return
++        want = self._policy_decision(n_live)
++        if want == self._want:
++            self._want_n += 1
++        else:
++            self._want, self._want_n = want, 1
++        if self._want_n < self.spec_policy_dwell:
++            return
++        k, budget = want
++        # re-entering drafting cold-starts each request with a full-KV draft round; update_requests
++        # staggers those cold starts so they fit the draft-KV buffer (_cold_start_room)
++        old_b = self.spec_cache_args.get("budget_ratio")
++        new_b = old_b
++        if k > 0 and budget is not None:
++            new_b = self._safe_budget(float(budget))
++        elif k > 0 and old_b is not None:
++            new_b = min(old_b, self._safe_budget(old_b))
++        if k == self.spec_stride and new_b == old_b:
++            return
++        if self.spec_switch_log is not None:
++            self.spec_switch_log.append((_time.perf_counter(), n_live, self.spec_stride, k, old_b, new_b))
++        self.spec_stride = k
++        if new_b != old_b:
++            self.spec_cache_args["budget_ratio"] = new_b
++
+     def add_request(self, request: Request, is_restore: bool = False) -> None:
+         """
+         This function puts an idle request into the active request queue,
+@@ -58,6 +174,17 @@ class SpecScheduler(BaseScheduler):
+ 
+         # Trying to permute the speculative steps
+         # for unified batch scheudler
++        if is_restore and (
++            self.spec_stride == 0 or request.status == Request.ReqExecType.NORMAL
++        ):
++            # [patch: in-call k switching] a restored request keeps its round state; a DRAFT one
++            # verifies at its next step and then goes NORMAL if speculation is off
++            return
++        if self.spec_stride == 0:
++            # [patch: spec off] spec_stride=0 -> plain decoding on the same engine/pool:
++            # requests stay NORMAL (full attention, 1 token per step), never draft
++            request.cur_spec_idx = 0
++            return
+         if is_restore:
+             assert request.status != Request.ReqExecType.NORMAL
+             assert request.initial_idx is not None
+@@ -120,12 +247,15 @@ class SpecScheduler(BaseScheduler):
+             ):
+                 return True
+             # Check for EOS token in last spec_stride+1 tokens
+-            for i in range(self.spec_stride + 1, 0, -1):
++            # [patch: in-call k switching] scan the widest possible round (construction-time stride)
++            for i in range(self._max_spec_stride + 1, 0, -1):
+                 if len(request.token_ids) - request.len_input < i:
+                     break
+                 if request.token_ids[-i] in self.eos_token_id:
+-                    # clear tokens after the EOS token
+-                    request.token_ids = request.token_ids[:-i]
++                    # clear tokens after the EOS token, but keep the EOS itself
++                    # (patched: upstream used [:-i], which also dropped the EOS, so callers saw
++                    #  every speculative output as length-truncated; BaseScheduler keeps EOS)
++                    request.token_ids = request.token_ids[: len(request.token_ids) - i + 1]
+                     return True
+             return False
+         else:
+@@ -138,6 +268,7 @@ class SpecScheduler(BaseScheduler):
+         Collect all needed metadata for model forward.
+         Collect common variable first, then call specialized function.
+         """
++        self._apply_spec_policy()  # [patch: in-call k switching]
+         token_ids = array.array("i")
+         token_indptr = array.array("i", [0])
+         pos_offsets = array.array("i")
+@@ -157,7 +288,9 @@ class SpecScheduler(BaseScheduler):
+             # Handle verification mode specially
+             if request.status == Request.ReqExecType.VERIFY:
+                 # include bonus token
+-                num_tokens = self.spec_stride + 1 - request.initial_idx
++                # [patch: in-call k switching] use the actual number of drafts this round; equals
++                # upstream's `spec_stride + 1 - initial_idx` unless k was lowered mid-round
++                num_tokens = request.len_draft_probs + 1
+                 request.kv_cache_ptr.allocate_tokens(1)
+             elif request.status in (
+                 Request.ReqExecType.DRAFT,
+@@ -315,6 +448,7 @@ class SpecScheduler(BaseScheduler):
+         3) If sync, execute verify for verification requests.
+         """
+         completed_requests: List[Request] = []
++        cold_room = self._cold_start_room()  # [patch: in-call k switching] staggered re-enable
+         remaining_requests: List[Request] = []
+ 
+         gen_token_ids_cpu = (
+@@ -539,8 +673,22 @@ class SpecScheduler(BaseScheduler):
+             if request.status == Request.ReqExecType.NORMAL:
+                 # NOTE (Yilong): This potentially can be adaptive
+                 # Only draft after fully prefilled
+-                if request.prefilled:
++                # [patch: spec off] never draft when spec_stride == 0
++                cold_need = request.len_kv_cache + self._max_spec_stride + 1
++                if (
++                    request.prefilled
++                    and self.spec_stride > 0
++                    and (cold_room is None or cold_need <= cold_room)
++                ):
++                    # [patch: in-call k switching] no room -> stays NORMAL (plain decode) this pass
++                    if cold_room is not None:
++                        cold_room -= cold_need
+                     assert request.len_draft_probs == 0
++                    if request.initial_idx is None:
++                        # [patch: in-call k switching] admitted while speculation was off (add_request
++                        # leaves initial_idx unset at spec_stride 0): start its first round at 0
++                        request.cur_spec_idx = 0
++                        request.initial_idx = 0
+                     request.status = Request.ReqExecType.DRAFT
+ 
+                     # Create speculative cache from current cache
+@@ -558,13 +706,14 @@ class SpecScheduler(BaseScheduler):
+                     selected_indices_metadatas.append(selected_indices_metadata)
+             elif request.status == Request.ReqExecType.DRAFT:
+                 request.cur_spec_idx += 1
+-                assert request.cur_spec_idx <= self.spec_stride
++                assert request.cur_spec_idx <= self._max_spec_stride
+                 assert (
+                     request.cur_spec_idx - request.initial_idx
+                     == request.len_draft_probs
+                 )
+                 # Draft → Verify transition (when we've collected enough spec tokens)
+-                if request.cur_spec_idx == self.spec_stride:
++                # [patch: in-call k switching] `>=`: k may have been lowered mid-round
++                if request.cur_spec_idx >= self.spec_stride:
+                     request.status = Request.ReqExecType.VERIFY
+             elif request.status == Request.ReqExecType.VERIFY:
+                 assert (
+@@ -579,11 +728,21 @@ class SpecScheduler(BaseScheduler):
+                 else:
+                     # directly verify as synchronous CPU
+                     request.len_draft_probs = 0  # update the length
+-                    request.status = Request.ReqExecType.DRAFT
++                    # [patch: in-call k switching] speculation switched off -> plain decoding
++                    request.status = (
++                        Request.ReqExecType.NORMAL
++                        if self.spec_stride == 0
++                        else Request.ReqExecType.DRAFT
++                    )
+             elif request.status == Request.ReqExecType.STALL:
+                 assert self.async_on == True
+                 request.len_draft_probs = 0  # update the length
+-                request.status = Request.ReqExecType.DRAFT
++                # [patch: in-call k switching] speculation switched off -> plain decoding
++                request.status = (
++                    Request.ReqExecType.NORMAL
++                    if self.spec_stride == 0
++                    else Request.ReqExecType.DRAFT
++                )
+             else:
+                 raise ValueError(f"Unknown request status: {request.status}")
+         assert output_token_ids_host is None or cnt_verify_idx == len(
+@@ -611,6 +770,7 @@ class SpecScheduler(BaseScheduler):
+ 
+         # update active requests
+         self.active_requests = remaining_requests
++        self._n_done += len(completed_requests)  # [patch: in-call k switching]
+         return completed_requests
+ 
+     def log_throughput_metrics(

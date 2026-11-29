@@ -1,0 +1,387 @@
+diff --git a/serve/model/model.py b/serve/model/model.py
+index 2a37f94..44a89d9 100644
+--- a/serve/model/model.py
++++ b/serve/model/model.py
+@@ -66,7 +66,12 @@ class KVPool:
+         )
+ 
+         # NOTE(Yilong): This could be super slow on certain machines.
+-        self._MAX_CPU_CAPACITY = math.ceil(self.capacity * 1.5)
++        # [patch: host KV ratio] pinned host pool for offloading = ratio x GPU pool (upstream 1.5).
++        # Pinning ~70 GB takes >15 min / OOMs under a 128G job; set SPARSESPEC_HOST_KV_RATIO lower
++        # for runs that never offload (e.g. calibration with B capped to fit the GPU pool).
++        self._MAX_CPU_CAPACITY = math.ceil(
++            self.capacity * float(os.environ.get("SPARSESPEC_HOST_KV_RATIO", "1.5"))
++        )
+         self._free_cpu = array.array("i", range(self._MAX_CPU_CAPACITY))
+         self._physical_mem_cpu = torch.empty(
+             (
+diff --git a/serve/scheduler/spec_scheduler.py b/serve/scheduler/spec_scheduler.py
+index 6a6b711..d0270f7 100644
+--- a/serve/scheduler/spec_scheduler.py
++++ b/serve/scheduler/spec_scheduler.py
+@@ -48,6 +48,162 @@ class SpecScheduler(BaseScheduler):
+         assert self.spec_stride + 1 <= RejectionSampler.MAX_SPEC_LEN
+         self.rejection_sampler = RejectionSampler()
+ 
++        # [patch: entropy gate] Off by default (entropy_tau=None -> upstream behaviour).
++        # A request stops drafting early (goes to VERIFY with fewer draft tokens) once the
++        # latest drafter entropy observed for its current round exceeds `entropy_tau` (nats).
++        # The rule depends only on drafter-side information and verification is unchanged
++        # (rejected position -> residual, end of draft -> bonus sampled from the target), so
++        # the output distribution is exactly the target model's: lossless.
++        # With async CPU the entropy of the newest draft arrives one cycle late, so the gate
++        # acts one position later than in sync mode (see the tau-sweep `lag` field).
++        # entropy_log: optional list; one (entropies[pos], n_accepted_drafts) tuple per verify round.
++        self.entropy_tau = kwargs.get("entropy_tau", None)
++        self.entropy_min_len = int(kwargs.get("entropy_min_len", 1) or 1)
++        self.entropy_log = kwargs.get("entropy_log", None)
++        self._track_entropy = (
++            self.entropy_tau is not None or self.entropy_log is not None
++        )
++
++        # [patch: in-call k switching] Optional `spec_policy(n_live, mean_ctx) -> k | (k, budget_ratio)`,
++        # (a 1-argument `spec_policy(n_live)` also works) consulted before every
++        # forward pass with the number of unfinished requests in this run() (submitted - finished).
++        # Lowering k makes drafting requests verify at the new length; k=0 moves each request to
++        # plain full-attention decoding (NORMAL) at its next draft boundary, keeping its KV pointer.
++        # k > 0 again later re-enters drafting from NORMAL (cold start: one full-KV draft round).
++        # A new decision is applied only after it has been requested `spec_policy_dwell` passes in a
++        # row (no flapping at table boundaries). k never exceeds the construction-time stride, which
++        # sizes the rejection/verify buffers. A new budget_ratio takes effect at each request's next
++        # KV selection (after its next verify) and is clamped to PillarAttn's draft-KV buffers.
++        # `spec_switch_log`: optional list; gets (time.perf_counter(), n_live, old_k, new_k) per change.
++        self._max_spec_stride = max(
++            self.spec_stride, getattr(self.spec_cache_class, "MAX_SPEC_STRIDE", 1) - 1
++        )
++        self.spec_policy = kwargs.get("spec_policy", None)
++        self.spec_switch_log = kwargs.get("spec_switch_log", None)
++        # `spec_live_log`: optional list; gets (time.perf_counter(), n_live, k) whenever n_live changes
++        self.spec_live_log = kwargs.get("spec_live_log", None)
++        self.spec_policy_dwell = int(kwargs.get("spec_policy_dwell", 8) or 1)
++        self._want = None
++        self._want_n = 0
++        self._last_n_live = None
++        self._n_total = 0
++        self._n_done = 0
++
++    def run(self, pending_requests: List[Request]) -> List[Request]:
++        # [patch: in-call k switching] live count = submitted - finished. Admission is gradual
++        # (chunked prefill), so active + offloaded undercounts at the start of a call.
++        self._n_total = len(pending_requests)
++        self._n_done = 0
++        return super().run(pending_requests)
++
++    def _policy_decision(self, n_live: int):
++        ctx = (
++            sum(r.len_kv_cache for r in self.active_requests) / len(self.active_requests)
++            if self.active_requests
++            else 0.0
++        )
++        try:
++            out = self.spec_policy(n_live, ctx)
++        except TypeError:
++            out = self.spec_policy(n_live)
++        k, budget = out if isinstance(out, tuple) else (out, None)
++        return max(0, min(int(k), self._max_spec_stride)), budget
++
++    def _safe_budget(self, budget: float) -> float:
++        """Largest budget_ratio <= `budget` that keeps every drafting request under PillarAttn's
++        per-request (MAX_LEN_SELECTED_KV_CACHE) and total (MAX_TOTAL_DRAFT_KV_LEN) buffers, with
++        headroom for the contexts to grow ~1k tokens before the next check."""
++        cls = self.spec_cache_class
++        per_max = getattr(cls, "MAX_LEN_SELECTED_KV_CACHE", 6144) - 64
++        tot_max = int(0.85 * getattr(cls, "MAX_TOTAL_DRAFT_KV_LEN", 128 * 1024))
++        lens = [r.len_kv_cache + 1024 for r in self.active_requests] or [1024]
++        floor = self.spec_cache_args.get("num_min_budget", 128)
++        b = min(budget, per_max / max(lens))
++        while b > 0.005 and sum(max(floor, b * L) for L in lens) > tot_max:
++            b *= 0.8
++        return b
++
++    def _cold_start_room(self):
++        """Draft-KV tokens still free for NORMAL->DRAFT cold starts in the next pass (None = no limit).
++
++        A cold-started request drafts over its full KV until its first verify, and every pass the
++        drafting requests' loaded KV (selected + recent) must fit MAX_TOTAL_DRAFT_KV_LEN (only an
++        assert upstream, stripped under -O). Without a policy, behaviour is upstream's."""
++        if self.spec_policy is None:
++            return None
++        cap = 0.85 * getattr(self.spec_cache_class, "MAX_TOTAL_DRAFT_KV_LEN", 128 * 1024)
++        b = self.spec_cache_args.get("budget_ratio") or 0.05
++        floor = self.spec_cache_args.get("num_min_budget", 128)
++        used = 0
++        for r in self.active_requests:
++            if r.status == Request.ReqExecType.NORMAL:
++                continue
++            ptr = r.kv_cache_ptr
++            if r.status == Request.ReqExecType.DRAFT and hasattr(ptr, "len_loading_indices"):
++                used += ptr.len_loading_indices + self._max_spec_stride + 1
++            else:  # VERIFY / STALL: next round loads its selected budget
++                used += max(floor, b * r.len_kv_cache) + self._max_spec_stride + 1
++        return cap - used
++
++    def _apply_spec_policy(self) -> None:
++        if self.spec_policy is None and self.spec_live_log is None:
++            return
++        import time as _time
++
++        n_live = self._n_total - self._n_done
++        if self.spec_live_log is not None and n_live != self._last_n_live:
++            self.spec_live_log.append((_time.perf_counter(), n_live, self.spec_stride))
++        self._last_n_live = n_live
++        if self.spec_policy is None or n_live == 0:
++            return
++        want = self._policy_decision(n_live)
++        if want == self._want:
++            self._want_n += 1
++        else:
++            self._want, self._want_n = want, 1
++        if self._want_n < self.spec_policy_dwell:
++            return
++        k, budget = want
++        # re-entering drafting cold-starts each request with a full-KV draft round; update_requests
++        # staggers those cold starts so they fit the draft-KV buffer (_cold_start_room)
++        old_b = self.spec_cache_args.get("budget_ratio")
++        new_b = old_b
++        if k > 0 and budget is not None:
++            new_b = self._safe_budget(float(budget))
++        elif k > 0 and old_b is not None:
++            new_b = min(old_b, self._safe_budget(old_b))
++        if k == self.spec_stride and new_b == old_b:
++            return
++        if self.spec_switch_log is not None:
++            self.spec_switch_log.append((_time.perf_counter(), n_live, self.spec_stride, k, old_b, new_b))
++        self.spec_stride = k
++        if new_b != old_b:
++            self.spec_cache_args["budget_ratio"] = new_b
++
++    @staticmethod
++    def _reset_entropy_state(request: Request) -> None:
++        request._ent_round = getattr(request, "_ent_round", 0) + 1
++        request._ents = {}
++        request._ent_last = None
++
++    def _record_draft_entropy(self, probs, src_start_pos, meta) -> None:
++        idx = torch.as_tensor(
++            np.asarray(src_start_pos, dtype=np.int64), device=probs.device
++        )
++        p = probs.index_select(0, idx).float()
++        ent = -(p * torch.log(p.clamp_min(1e-30))).sum(-1)
++        for (request, rnd, pos), e in zip(meta, ent.tolist()):
++            if getattr(request, "_ent_round", 0) != rnd:
++                continue  # stale: the request was verified or retracted since
++            request._ents[pos] = e
++            request._ent_last = (pos, e)
++
++    def _entropy_stop(self, request: Request) -> bool:
++        if self.entropy_tau is None or request.len_draft_probs < self.entropy_min_len:
++            return False
++        last = getattr(request, "_ent_last", None)
++        return last is not None and last[1] > self.entropy_tau
++
+     def add_request(self, request: Request, is_restore: bool = False) -> None:
+         """
+         This function puts an idle request into the active request queue,
+@@ -58,6 +214,17 @@ class SpecScheduler(BaseScheduler):
+ 
+         # Trying to permute the speculative steps
+         # for unified batch scheudler
++        if is_restore and (
++            self.spec_stride == 0 or request.status == Request.ReqExecType.NORMAL
++        ):
++            # [patch: in-call k switching] a restored request keeps its round state; a DRAFT one
++            # verifies at its next step and then goes NORMAL if speculation is off
++            return
++        if self.spec_stride == 0:
++            # [patch: spec off] spec_stride=0 -> plain decoding on the same engine/pool:
++            # requests stay NORMAL (full attention, 1 token per step), never draft
++            request.cur_spec_idx = 0
++            return
+         if is_restore:
+             assert request.status != Request.ReqExecType.NORMAL
+             assert request.initial_idx is not None
+@@ -90,6 +257,8 @@ class SpecScheduler(BaseScheduler):
+             else:
+                 raise ValueError(f"Unknown batch policy: {self._args['batch_policy']}")
+             request.initial_idx = request.cur_spec_idx
++            if self._track_entropy:  # [patch: entropy gate] new or re-admitted request
++                self._reset_entropy_state(request)
+ 
+     def is_request_complete(self, request: Request, check_idx=-1) -> bool:
+         # sanity-check
+@@ -120,12 +289,15 @@ class SpecScheduler(BaseScheduler):
+             ):
+                 return True
+             # Check for EOS token in last spec_stride+1 tokens
+-            for i in range(self.spec_stride + 1, 0, -1):
++            # [patch: in-call k switching] scan the widest possible round (construction-time stride)
++            for i in range(self._max_spec_stride + 1, 0, -1):
+                 if len(request.token_ids) - request.len_input < i:
+                     break
+                 if request.token_ids[-i] in self.eos_token_id:
+-                    # clear tokens after the EOS token
+-                    request.token_ids = request.token_ids[:-i]
++                    # clear tokens after the EOS token, but keep the EOS itself
++                    # (patched: upstream used [:-i], which also dropped the EOS, so callers saw
++                    #  every speculative output as length-truncated; BaseScheduler keeps EOS)
++                    request.token_ids = request.token_ids[: len(request.token_ids) - i + 1]
+                     return True
+             return False
+         else:
+@@ -138,6 +310,7 @@ class SpecScheduler(BaseScheduler):
+         Collect all needed metadata for model forward.
+         Collect common variable first, then call specialized function.
+         """
++        self._apply_spec_policy()  # [patch: in-call k switching]
+         token_ids = array.array("i")
+         token_indptr = array.array("i", [0])
+         pos_offsets = array.array("i")
+@@ -151,13 +324,16 @@ class SpecScheduler(BaseScheduler):
+         probs_src_start_pos = array.array("i")
+         probs_token_num_list = array.array("i")
+         probs_tgt_tensor_ptrs = array.array("q")
++        probs_entropy_meta = []  # [patch: entropy gate] (request, round, draft pos)
+ 
+         nvtx.range_push("Metadata collect")
+         for request in self.active_requests:
+             # Handle verification mode specially
+             if request.status == Request.ReqExecType.VERIFY:
+                 # include bonus token
+-                num_tokens = self.spec_stride + 1 - request.initial_idx
++                # [patch: entropy gate] use the actual number of drafts this round; equals
++                # upstream's `spec_stride + 1 - initial_idx` unless the gate ended drafting early
++                num_tokens = request.len_draft_probs + 1
+                 request.kv_cache_ptr.allocate_tokens(1)
+             elif request.status in (
+                 Request.ReqExecType.DRAFT,
+@@ -179,6 +355,10 @@ class SpecScheduler(BaseScheduler):
+                     probs_tgt_tensor_ptrs.append(
+                         request.draft_probs[request.len_draft_probs].data_ptr()
+                     )
++                    if self._track_entropy:
++                        probs_entropy_meta.append(
++                            (request, request._ent_round, request.len_draft_probs)
++                        )
+                     request.len_draft_probs += num_tokens  # clear after verify
+             elif request.status == Request.ReqExecType.STALL:
+                 assert self.async_on == True
+@@ -236,6 +416,7 @@ class SpecScheduler(BaseScheduler):
+                 "probs_src_start_pos": probs_src_start_pos,
+                 "probs_token_num_list": probs_token_num_list,
+                 "probs_tgt_tensor_ptrs": probs_tgt_tensor_ptrs,
++                "probs_entropy_meta": probs_entropy_meta,
+             }
+         )
+ 
+@@ -297,6 +478,12 @@ class SpecScheduler(BaseScheduler):
+         self.log_throughput_metrics(
+             spec_tokens_count, accepted_tokens - 1, accepted_tokens
+         )
++        # [patch: entropy gate] log this round, then start a fresh one
++        if self._track_entropy:
++            if self.entropy_log is not None:
++                ents = [request._ents.get(i, float("nan")) for i in range(spec_tokens_count)]
++                self.entropy_log.append((ents, accepted_tokens - 1))
++            self._reset_entropy_state(request)
+         return selected_indices_metadata
+ 
+     def update_requests(
+@@ -315,6 +502,7 @@ class SpecScheduler(BaseScheduler):
+         3) If sync, execute verify for verification requests.
+         """
+         completed_requests: List[Request] = []
++        cold_room = self._cold_start_room()  # [patch: in-call k switching] staggered re-enable
+         remaining_requests: List[Request] = []
+ 
+         gen_token_ids_cpu = (
+@@ -337,6 +525,13 @@ class SpecScheduler(BaseScheduler):
+                     token_num_list=probs_token_num_list,
+                 )
+                 nvtx.range_pop()
++                # [patch: entropy gate] drafter entropy of the rows just scattered
++                if input_metadata.get("probs_entropy_meta"):
++                    self._record_draft_entropy(
++                        gen_token_probs_gpu,
++                        probs_src_start_pos,
++                        input_metadata["probs_entropy_meta"],
++                    )
+ 
+         # 2. Gathering the necessary data for batched verification,
+         # including draft_token_ids, bonus_token_id, draft_probs, and target_probs
+@@ -539,8 +734,22 @@ class SpecScheduler(BaseScheduler):
+             if request.status == Request.ReqExecType.NORMAL:
+                 # NOTE (Yilong): This potentially can be adaptive
+                 # Only draft after fully prefilled
+-                if request.prefilled:
++                # [patch: spec off] never draft when spec_stride == 0
++                cold_need = request.len_kv_cache + self._max_spec_stride + 1
++                if (
++                    request.prefilled
++                    and self.spec_stride > 0
++                    and (cold_room is None or cold_need <= cold_room)
++                ):
++                    # [patch: in-call k switching] no room -> stays NORMAL (plain decode) this pass
++                    if cold_room is not None:
++                        cold_room -= cold_need
+                     assert request.len_draft_probs == 0
++                    if request.initial_idx is None:
++                        # [patch: in-call k switching] admitted while speculation was off (add_request
++                        # leaves initial_idx unset at spec_stride 0): start its first round at 0
++                        request.cur_spec_idx = 0
++                        request.initial_idx = 0
+                     request.status = Request.ReqExecType.DRAFT
+ 
+                     # Create speculative cache from current cache
+@@ -558,13 +767,17 @@ class SpecScheduler(BaseScheduler):
+                     selected_indices_metadatas.append(selected_indices_metadata)
+             elif request.status == Request.ReqExecType.DRAFT:
+                 request.cur_spec_idx += 1
+-                assert request.cur_spec_idx <= self.spec_stride
++                assert request.cur_spec_idx <= self._max_spec_stride
+                 assert (
+                     request.cur_spec_idx - request.initial_idx
+                     == request.len_draft_probs
+                 )
+                 # Draft → Verify transition (when we've collected enough spec tokens)
+-                if request.cur_spec_idx == self.spec_stride:
++                # [patch: entropy gate] or when the drafter has become too uncertain
++                # [patch: in-call k switching] `>=`: k may have been lowered mid-round
++                if request.cur_spec_idx >= self.spec_stride or self._entropy_stop(
++                    request
++                ):
+                     request.status = Request.ReqExecType.VERIFY
+             elif request.status == Request.ReqExecType.VERIFY:
+                 assert (
+@@ -579,11 +792,21 @@ class SpecScheduler(BaseScheduler):
+                 else:
+                     # directly verify as synchronous CPU
+                     request.len_draft_probs = 0  # update the length
+-                    request.status = Request.ReqExecType.DRAFT
++                    # [patch: in-call k switching] speculation switched off -> plain decoding
++                    request.status = (
++                        Request.ReqExecType.NORMAL
++                        if self.spec_stride == 0
++                        else Request.ReqExecType.DRAFT
++                    )
+             elif request.status == Request.ReqExecType.STALL:
+                 assert self.async_on == True
+                 request.len_draft_probs = 0  # update the length
+-                request.status = Request.ReqExecType.DRAFT
++                # [patch: in-call k switching] speculation switched off -> plain decoding
++                request.status = (
++                    Request.ReqExecType.NORMAL
++                    if self.spec_stride == 0
++                    else Request.ReqExecType.DRAFT
++                )
+             else:
+                 raise ValueError(f"Unknown request status: {request.status}")
+         assert output_token_ids_host is None or cnt_verify_idx == len(
+@@ -611,6 +834,7 @@ class SpecScheduler(BaseScheduler):
+ 
+         # update active requests
+         self.active_requests = remaining_requests
++        self._n_done += len(completed_requests)  # [patch: in-call k switching]
+         return completed_requests
+ 
+     def log_throughput_metrics(

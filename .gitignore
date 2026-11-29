@@ -1,0 +1,26 @@
+# Generated from the shared notebooks (see README "Reproducing")
+grpo/
+harness/
+rollout_engine.py
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Job logs and Slurm output
+jobs/*.log
+*.out
+
+# Local working notes (not part of the write-up)
+PROGRESS.md
+NOTES_LOCAL.md
+results/progress_archive_*.md
+
+# Large artifacts: checkpoints and caches live under $SCRATCH, never in the repo
+*.pt
+*.safetensors
+checkpoints/
+
+# Course documents
+*.pdf

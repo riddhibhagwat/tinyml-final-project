@@ -1,0 +1,12 @@
+{
+  "k": [
+    "_job_args.spec_stride"
+  ],
+  "sparsity": [
+    "_job_args.budget_ratio"
+  ],
+  "enable": [],
+  "entropy_tau": [
+    "_job_args.entropy_tau"
+  ]
+}

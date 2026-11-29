@@ -1,0 +1,3 @@
+run,steps,n_steps,rollout_s_total,rollout_tok_s,acceptance,reward_mean,avg_output_len,frac_truncated,rollout_s_per_1k_out_tok,rollout_vs_plain_%,rollout_per_tok_vs_plain_%
+plain SparseSpec (k=8),190,160,12485.0,6849.0,0.735,0.773,4155.0,0.181,18.78,0.0,0.0
+"adaptive, policy_2d",190,160,11434.0,7601.0,0.828,0.775,4205.0,0.18,16.99,-8.4,-9.5
