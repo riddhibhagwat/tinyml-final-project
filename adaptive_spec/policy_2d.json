@@ -1,0 +1,213 @@
+{
+  "table": [
+    {
+      "ctx": 1024,
+      "B": 1,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 1024,
+      "B": 2,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 1024,
+      "B": 4,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 1024,
+      "B": 8,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 1024,
+      "B": 16,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 1024,
+      "B": 32,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 1024,
+      "B": 64,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 1024,
+      "B": 128,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 1024,
+      "B": 192,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 1024,
+      "B": 256,
+      "k": 4,
+      "sparsity": null
+    },
+    {
+      "ctx": 2048,
+      "B": 1,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 2048,
+      "B": 2,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 2048,
+      "B": 4,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 2048,
+      "B": 8,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 2048,
+      "B": 16,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 2048,
+      "B": 32,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 2048,
+      "B": 64,
+      "k": 4,
+      "sparsity": 0.1
+    },
+    {
+      "ctx": 2048,
+      "B": 128,
+      "k": 6,
+      "sparsity": 0.1
+    },
+    {
+      "ctx": 2048,
+      "B": 192,
+      "k": 6,
+      "sparsity": null
+    },
+    {
+      "ctx": 3584,
+      "B": 1,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 3584,
+      "B": 2,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 3584,
+      "B": 4,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 3584,
+      "B": 8,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 3584,
+      "B": 16,
+      "k": 3,
+      "sparsity": 0.1
+    },
+    {
+      "ctx": 3584,
+      "B": 32,
+      "k": 8,
+      "sparsity": 0.2
+    },
+    {
+      "ctx": 3584,
+      "B": 64,
+      "k": 6,
+      "sparsity": 0.1
+    },
+    {
+      "ctx": 3584,
+      "B": 96,
+      "k": 6,
+      "sparsity": null
+    },
+    {
+      "ctx": 7168,
+      "B": 1,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 7168,
+      "B": 2,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 7168,
+      "B": 4,
+      "k": 0,
+      "sparsity": null
+    },
+    {
+      "ctx": 7168,
+      "B": 8,
+      "k": 6,
+      "sparsity": 0.2
+    },
+    {
+      "ctx": 7168,
+      "B": 16,
+      "k": 6,
+      "sparsity": 0.1
+    },
+    {
+      "ctx": 7168,
+      "B": 32,
+      "k": 6,
+      "sparsity": 0.1
+    },
+    {
+      "ctx": 7168,
+      "B": 64,
+      "k": 8,
+      "sparsity": null
+    }
+  ],
+  "source": [
+    "results/data/bench/calib_sweep.jsonl (600 points, H100 80GB SXM, Qwen3-1.7B base model)"
+  ],
+  "min_gain": 0.03,
+  "metric": "decode_tok_s"
+}

@@ -1,0 +1,362 @@
+diff -ru a/serve/scheduler/scheduler.py b/serve/scheduler/scheduler.py
+--- a/serve/scheduler/scheduler.py	2026-12-07 15:41:02
++++ b/serve/scheduler/scheduler.py	2026-12-07 15:42:08
+@@ -126,8 +126,18 @@
+                                 f"Skip retracting STALL request, tweaking the strict monotonous length."
+                             )
+                             continue
++                        if getattr(req, "_hist_state", None) is not None:
++                            continue  # [patch: history drafts (Q2)] never split a history round
+                         request = req
+                         break
++                    if request is None:
++                        # [patch: history drafts (Q2)] only history rounds left: abort a feeding one
++                        for req in self.active_requests[::-1]:
++                            if getattr(req, "_hist_state", None) == "feed":
++                                del req.token_ids[-req._hist_m :]
++                                req._hist_state = None
++                                request = req
++                                break
+                     assert request is not None
+ 
+                     # directly release all the kv cache
+@@ -226,8 +236,18 @@
+                                     f"Skip offloading STALL request, tweaking the strict monotonous length."
+                                 )
+                                 continue
++                            if getattr(req, "_hist_state", None) is not None:
++                                continue  # [patch: history drafts (Q2)] never split a history round
+                             request = req
+                             break
++                        if request is None:
++                            # [patch: history drafts (Q2)] only history rounds left: abort a feeding one
++                            for req in self.active_requests[::-1]:
++                                if getattr(req, "_hist_state", None) == "feed":
++                                    del req.token_ids[-req._hist_m :]
++                                    req._hist_state = None
++                                    request = req
++                                    break
+                         assert request is not None
+ 
+                         self.offloading_request = request.offload()
+diff -ru a/serve/scheduler/spec_scheduler.py b/serve/scheduler/spec_scheduler.py
+--- a/serve/scheduler/spec_scheduler.py	2026-12-07 15:41:02
++++ b/serve/scheduler/spec_scheduler.py	2026-12-07 15:42:08
+@@ -73,6 +73,187 @@
+         self._n_total = 0
+         self._n_done = 0
+ 
++        # [patch: history drafts (Q2)] Optional rollout-history drafter for requests that decode
++        # plainly (NORMAL), i.e. where the speculation policy has switched PillarAttn off (k=0).
++        # `history_proposer(request, k) -> list[int]` proposes up to k tokens to follow
++        # request.token_ids (prompt + output so far); `history_proposer.has(request)` (optional)
++        # says whether it could ever propose for this request. A history round:
++        #   probe   (STALL, 1 idle pass)  only when the last token is still an async placeholder:
++        #           wait one pass so it is known, then ask for drafts;
++        #   feed    (NORMAL)  forward [last token, d_1..d_m] with full attention, causal (like a
++        #           prefill chunk), which yields the target distribution at all m+1 positions;
++        #   resolve (STALL, 1 idle pass)  exact speculative rejection sampling with a one-hot draft:
++        #           accept d_j w.p. p_j(d_j); on the first rejection draw from p_j with d_j removed;
++        #           if all m accepted, the bonus token is the one sampled from p_{m+1}.
++        # The output distribution is unchanged (lossless) and the KV of rejected drafts is retracted.
++        # After a resolve the request's tokens are all known, so the next round needs no probe.
++        # `history_stats` (dict, optional) accumulates counters. Without a proposer: upstream behaviour.
++        self.history_proposer = kwargs.get("history_proposer", None)
++        self.history_max_draft = int(kwargs.get("history_max_draft", 8) or 8)
++        self.history_min_draft = int(kwargs.get("history_min_draft", 1) or 1)
++        self.history_probe_every = int(kwargs.get("history_probe_every", 16) or 16)
++        self.history_stats = kwargs.get("history_stats", None)
++        if self.history_proposer is not None:
++            assert self.async_on, "history drafting is implemented for async_cpu=True only"
++
++    # ------------------------------------------------------------------ [patch: history drafts (Q2)]
++    def _hist_count(self, key: str, v: int = 1) -> None:
++        if self.history_stats is not None:
++            self.history_stats[key] = self.history_stats.get(key, 0) + v
++
++    def _hist_active(self) -> bool:
++        # history drafts only where PillarAttn drafting is off; with k>0 requests draft as upstream
++        return self.history_proposer is not None and self.spec_stride == 0
++
++    def _hist_has(self, request: Request) -> bool:
++        has = getattr(self.history_proposer, "has", None)
++        return True if has is None else bool(has(request))
++
++    def _hist_done(self, request: Request) -> bool:
++        """Completion for a request whose token_ids are all real (no async placeholder)."""
++        if request.len_token_ids > request.len_input and request.token_ids[-1] in self.eos_token_id:
++            return True
++        return (
++            request.len_oracle_ctx is not None
++            and request.len_token_ids >= request.len_oracle_ctx
++        )
++
++    def _hist_try_feed(self, request: Request) -> bool:
++        """All token_ids are real and len_kv == len_token_ids - 1. Ask for drafts; on success append
++        them and mark the request to feed [last token, drafts] in the next pass."""
++        request._hist_since = 0
++        if not (self._hist_active() and self._hist_has(request)):
++            return False
++        room = (
++            request.len_oracle_ctx - request.len_token_ids - 1
++            if request.len_oracle_ctx is not None
++            else self.history_max_draft
++        )
++        k = min(self.history_max_draft, room, self._args["chunk_size"] - 1)
++        if k < self.history_min_draft:
++            return False
++        self._hist_count("lookups")
++        drafts = self.history_proposer(request, k)
++        drafts = [int(t) for t in list(drafts)[:k]] if drafts is not None else []
++        if len(drafts) < self.history_min_draft:
++            return False
++        self._hist_count("rounds")
++        self._hist_count("drafted", len(drafts))
++        request.token_ids.extend(drafts)
++        request._hist_m = len(drafts)
++        request._hist_state = "feed"
++        request.status = Request.ReqExecType.NORMAL
++        return True
++
++    def history_verified(self, request, base_pos, row_start, probs, out_tokens, num_accepted):
++        """Hook called once per resolved history round (Q3's log-prob capture wraps it).
++        out_tokens[j] sits at token position base_pos + j and was scored by row row_start + j of
++        `probs`; the first `num_accepted` are accepted drafts, the last is recovered or bonus."""
++        return None
++
++    def _hist_resolve_batch(self, reqs, gen_token_ids_cpu, gen_token_probs_gpu):
++        """Rejection-sample every request in `resolve` state at once. Returns {id(req): (out, n_acc)}."""
++        rows, toks, spans = [], [], []
++        for r in reqs:
++            s, e = r._hist_rows
++            m = r._hist_m
++            assert e - s == m + 1, f"history feed spanned {e - s} rows, expected {m + 1}"
++            spans.append((len(rows), m, s))
++            rows.extend(range(s, s + m))
++            toks.extend(r.token_ids[-m:])
++        dev = gen_token_probs_gpu.device
++        rows_t = torch.tensor(rows, dtype=torch.long, device=dev)
++        toks_t = torch.tensor(toks, dtype=torch.long, device=dev)
++        p_draft = gen_token_probs_gpu[rows_t, toks_t]
++        accept = (torch.rand(len(rows), device=dev) < p_draft).cpu().numpy()
++        results, rej = {}, []
++        for r, (off, m, s) in zip(reqs, spans):
++            a = accept[off : off + m]
++            n_acc = int(np.argmin(a)) if not a.all() else m
++            drafts = list(r.token_ids[-m:])
++            if n_acc == m:
++                out = drafts + [int(gen_token_ids_cpu[s + m])]  # bonus, sampled from p_{m+1}
++            else:
++                out = drafts[:n_acc] + [None]
++                rej.append((r, s + n_acc, drafts[n_acc]))
++            results[id(r)] = (out, n_acc)
++        if rej:
++            rr = torch.tensor([x[1] for x in rej], dtype=torch.long, device=dev)
++            dd = torch.tensor([x[2] for x in rej], dtype=torch.long, device=dev)
++            resid = gen_token_probs_gpu[rr].clone()
++            resid[torch.arange(len(rej), device=dev), dd] = 0.0
++            resid = resid / resid.sum(dim=-1, keepdim=True).clamp_min(1e-30)
++            drawn = torch.multinomial(resid, 1).squeeze(-1).cpu().tolist()
++            for (r, _, _), t in zip(rej, drawn):
++                results[id(r)][0][-1] = int(t)
++        return results
++
++    def _hist_update(self, idx, request, token_indptr, gen_token_ids_cpu, gen_token_probs_gpu,
++                     resolved, completed_requests, remaining_requests):
++        """update_requests for a request inside a history round. Returns True if it may draft."""
++        state = request._hist_state
++        if state == "feed":
++            # forward ran on [last token, d_1..d_m]; its probs arrive next pass (async)
++            assert request.len_kv_cache == request.len_token_ids
++            request._hist_rows = (token_indptr[idx], token_indptr[idx + 1])
++            request._hist_state = "resolve"
++            request.status = Request.ReqExecType.STALL
++            remaining_requests.append(request)
++            return False
++        if state == "probe":
++            s, e = request._hist_tok_rows
++            del request._hist_tok_rows
++            assert request.token_ids[-1] == -233, "probe expects the async placeholder"
++            request.token_ids[-1] = int(gen_token_ids_cpu[e - 1])
++        elif state == "resolve":
++            out, n_acc = resolved[id(request)]
++            m = request._hist_m
++            s, _ = request._hist_rows
++            del request._hist_rows
++            base_pos = request.len_token_ids - m
++            del request.token_ids[-m:]
++            request.kv_cache_ptr.retract_tokens(m - n_acc)  # keep KV of the last token + accepted drafts
++            request.token_ids.extend(out)
++            self._hist_count("accepted", n_acc)
++            self._hist_count("committed", len(out))
++            self.history_verified(request, base_pos, s, gen_token_probs_gpu, out, n_acc)
++            # cut at the first EOS or at the output budget
++            for j, t in enumerate(out):
++                if t in self.eos_token_id:
++                    del request.token_ids[base_pos + j + 1 :]
++                    break
++            if request.len_oracle_ctx is not None and request.len_token_ids > request.len_oracle_ctx:
++                del request.token_ids[request.len_oracle_ctx :]
++        else:
++            raise ValueError(f"unknown history state {state}")
++        request._hist_state = None
++        request.status = Request.ReqExecType.NORMAL
++        if self._hist_done(request):
++            request.retire()
++            completed_requests.append(request)
++            return False
++        remaining_requests.append(request)
++        if self._hist_try_feed(request):
++            return False
++        return True  # plain NORMAL again (no placeholder pending); may re-enter PillarAttn drafting
++
++    def _hist_maybe_probe(self, request) -> None:
++        """Called for a NORMAL request right after its async placeholder was appended."""
++        request._hist_since = getattr(request, "_hist_since", self.history_probe_every) + 1
++        if (
++            self._hist_active()
++            and request.prefilled
++            and request._hist_since >= self.history_probe_every
++            and hasattr(request, "token_indptr")
++            and request.token_ids[-1] == -233
++            and self._hist_has(request)
++        ):
++            self._hist_count("probes")
++            request._hist_tok_rows = request.token_indptr
++            del request.token_indptr  # we fill the placeholder ourselves next pass
++            request._hist_state = "probe"
++            request.status = Request.ReqExecType.STALL
++
+     def run(self, pending_requests: List[Request]) -> List[Request]:
+         # [patch: in-call k switching] live count = submitted - finished. Admission is gradual
+         # (chunked prefill), so active + offloaded undercounts at the start of a call.
+@@ -432,6 +613,43 @@
+         )
+         return selected_indices_metadata
+ 
++    def _normal_to_draft(self, idx, request, cold_room, selected_indices_metadatas):
++        """Upstream NORMAL -> DRAFT transition (factored out by [patch: history drafts (Q2)])."""
++        # NOTE (Yilong): This potentially can be adaptive
++        # Only draft after fully prefilled
++        # [patch: spec off] never draft when spec_stride == 0
++        cold_need = request.len_kv_cache + self._max_spec_stride + 1
++        if (
++            request.prefilled
++            and self.spec_stride > 0
++            and (cold_room is None or cold_need <= cold_room)
++        ):
++            # [patch: in-call k switching] no room -> stays NORMAL (plain decode) this pass
++            if cold_room is not None:
++                cold_room -= cold_need
++            assert request.len_draft_probs == 0
++            if request.initial_idx is None:
++                # [patch: in-call k switching] admitted while speculation was off (add_request
++                # leaves initial_idx unset at spec_stride 0): start its first round at 0
++                request.cur_spec_idx = 0
++                request.initial_idx = 0
++            request.status = Request.ReqExecType.DRAFT
++
++            # Create speculative cache from current cache
++            request.kv_cache_ptr, selected_indices_metadata = (
++                self.spec_cache_class.from_kv_cache(
++                    request.kv_cache_ptr, **self.spec_cache_args
++                )
++            )
++            selected_indices_metadata["idx"] = idx
++            # assume normal directly go to draft. no previous stage
++            selected_indices_metadata["prev_idx"] = -1 if self.async_on else idx
++            selected_indices_metadata["len_kv_indices"] = (
++                request.kv_cache_ptr.len_kv_cache
++            )
++            selected_indices_metadatas.append(selected_indices_metadata)
++        return cold_room
++
+     def update_requests(
+         self,
+         token_indptr: array.array,  # current iter
+@@ -487,7 +705,7 @@
+             Request.ReqExecType.STALL if self.async_on else Request.ReqExecType.VERIFY
+         )
+         for idx, request in enumerate(self.active_requests):
+-            if request.status == selected_status:
++            if request.status == selected_status and getattr(request, "_hist_state", None) is None:
+                 if self.async_on:
+                     assert request.status == Request.ReqExecType.STALL
+                     assert hasattr(request, "token_indptr")
+@@ -582,9 +800,22 @@
+         # to avoid frequent HtoD overhead
+         nvtx.range_push("Status transition and metadata collect")
+         selected_indices_metadatas = []
++        # [patch: history drafts (Q2)] exact rejection sampling for all rounds fed last pass
++        hist_resolve = [r for r in self.active_requests if getattr(r, "_hist_state", None) == "resolve"]
++        hist_resolved = (
++            self._hist_resolve_batch(hist_resolve, gen_token_ids_cpu, gen_token_probs_gpu)
++            if hist_resolve
++            else {}
++        )
+         # counter for checked verifiable requests
+         cnt_verify_idx = 0
+         for idx, request in enumerate(self.active_requests):
++            # [patch: history drafts (Q2)] requests inside a history round are handled separately
++            if getattr(request, "_hist_state", None) is not None:
++                if self._hist_update(idx, request, token_indptr, gen_token_ids_cpu, gen_token_probs_gpu,
++                                     hist_resolved, completed_requests, remaining_requests):
++                    cold_room = self._normal_to_draft(idx, request, cold_room, selected_indices_metadatas)
++                continue
+             # Step 1. Process the generated tokens for this request
+             if request.status in (
+                 Request.ReqExecType.NORMAL,
+@@ -671,39 +902,10 @@
+ 
+             # Step 3. Transition request state for next iteration
+             if request.status == Request.ReqExecType.NORMAL:
+-                # NOTE (Yilong): This potentially can be adaptive
+-                # Only draft after fully prefilled
+-                # [patch: spec off] never draft when spec_stride == 0
+-                cold_need = request.len_kv_cache + self._max_spec_stride + 1
+-                if (
+-                    request.prefilled
+-                    and self.spec_stride > 0
+-                    and (cold_room is None or cold_need <= cold_room)
+-                ):
+-                    # [patch: in-call k switching] no room -> stays NORMAL (plain decode) this pass
+-                    if cold_room is not None:
+-                        cold_room -= cold_need
+-                    assert request.len_draft_probs == 0
+-                    if request.initial_idx is None:
+-                        # [patch: in-call k switching] admitted while speculation was off (add_request
+-                        # leaves initial_idx unset at spec_stride 0): start its first round at 0
+-                        request.cur_spec_idx = 0
+-                        request.initial_idx = 0
+-                    request.status = Request.ReqExecType.DRAFT
+-
+-                    # Create speculative cache from current cache
+-                    request.kv_cache_ptr, selected_indices_metadata = (
+-                        self.spec_cache_class.from_kv_cache(
+-                            request.kv_cache_ptr, **self.spec_cache_args
+-                        )
+-                    )
+-                    selected_indices_metadata["idx"] = idx
+-                    # assume normal directly go to draft. no previous stage
+-                    selected_indices_metadata["prev_idx"] = -1 if self.async_on else idx
+-                    selected_indices_metadata["len_kv_indices"] = (
+-                        request.kv_cache_ptr.len_kv_cache
+-                    )
+-                    selected_indices_metadatas.append(selected_indices_metadata)
++                # [patch: history drafts (Q2)] with PillarAttn off, periodically look up history drafts
++                self._hist_maybe_probe(request)
++                if getattr(request, "_hist_state", None) is None:
++                    cold_room = self._normal_to_draft(idx, request, cold_room, selected_indices_metadatas)
+             elif request.status == Request.ReqExecType.DRAFT:
+                 request.cur_spec_idx += 1
+                 assert request.cur_spec_idx <= self._max_spec_stride
+@@ -743,6 +945,9 @@
+                     if self.spec_stride == 0
+                     else Request.ReqExecType.DRAFT
+                 )
++                if request.status == Request.ReqExecType.NORMAL:
++                    # [patch: history drafts (Q2)] tokens are all known right after a verify
++                    self._hist_try_feed(request)
+             else:
+                 raise ValueError(f"Unknown request status: {request.status}")
+         assert output_token_ids_host is None or cnt_verify_idx == len(

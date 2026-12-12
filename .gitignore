@@ -1,0 +1,14 @@
+# Generated from the notebooks by tools/pull_team_code.py
+grpo/
+harness/
+tests/
+rollout_engine.py
+
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+logs/
+*.log
+*.pt
+*.safetensors
+checkpoints/
