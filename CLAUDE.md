@@ -93,6 +93,10 @@ used for the README runs: the same plus an entropy gate that is off by default.
 
 ## Running
 
+**One command:** `./run_all.sh figures|check|all|report|status` does the setup and steps 1-3 below
+(build → offline check → GRPO pair → report in `<OUT>/report/summary.md`). `SKIP_BUILD=1` if the env was
+built before the build job wrote its `$ENV/.sparsespec_build_ok` marker. Step by step:
+
 Submit from the repository root. Logs go to `jobs/<job name>_<job id>.log`.
 
 1. **Offline check (~10 min).** Same prompts and GPU for both arms:

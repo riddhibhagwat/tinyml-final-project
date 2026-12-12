@@ -51,4 +51,5 @@ echo "=== extras"; pip install matplotlib pandas numpy nvidia-ml-py math-verify 
 
 python -c "import torch, flashinfer; print('torch', torch.__version__, torch.version.cuda, torch.cuda.get_device_name()); print('flashinfer', flashinfer.__file__)"
 python -c "from huggingface_hub import snapshot_download; print(snapshot_download('Qwen/Qwen3-1.7B'))"
+touch "$ENV/.sparsespec_build_ok"   # run_all.sh checks this marker
 echo "BUILD OK  $(date)"
