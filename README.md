@@ -1,18 +1,14 @@
 # Rollout Rush: faster RL rollouts with speculative decoding
 
-Riddhi Bhagwat, Nidhi, Jocelyn
-
 In GRPO training, generating rollouts takes most of each step. [SparseSpec](https://github.com/sspec-project/SparseSpec) speeds up generation by drafting tokens with sparse attention and verifying them with full attention. We tested three ways to make SparseSpec fit the shape of RL training better, alone and in combination.
-
-![Method](figures/q3_method.png)
 
 ## Optimizations
 
 | | Idea | Code |
 |---|---|---|
-| **Q1. Log-prob reuse** (Riddhi) | The verifier already computes each token's probability, so reuse it as PPO's π_old instead of running a separate trainer forward pass. | `grpo_riddhi.ipynb` → `grpo/sparsespec_lp.py`; analysis in `q3_logprob_reuse.ipynb` |
-| **Q2. Rollout-history drafter** (Nidhi) | GRPO revisits the same prompts every epoch, so earlier rollouts for a prompt can serve as a nearly free drafter. | `q2_history_drafter_poster.ipynb`; inside SparseSpec: `history_spec/`, `patches/sparsespec_history.diff` |
-| **Q3. Adaptive draft length and sparsity** (Jocelyn) | Pick SparseSpec's draft length and KV sparsity from the live batch size and context length, and turn drafting off when it does not pay. | `adaptive_spec/`, `patches/sparsespec_adaptive.diff` (details: branch `concurrency_adaptive_sparsespec`) |
+| **Q1. Log-prob reuse** | The verifier already computes each token's probability, so reuse it as PPO's π_old instead of running a separate trainer forward pass. | `grpo_riddhi.ipynb` → `grpo/sparsespec_lp.py`; analysis in `q3_logprob_reuse.ipynb` |
+| **Q2. Rollout-history drafter** | GRPO revisits the same prompts every epoch, so earlier rollouts for a prompt can serve as a nearly free drafter. | `q2_history_drafter_poster.ipynb`; inside SparseSpec: `history_spec/`, `patches/sparsespec_history.diff` |
+| **Q3. Adaptive draft length and sparsity** | Pick SparseSpec's draft length and KV sparsity from the live batch size and context length, and turn drafting off when it does not pay. | `adaptive_spec/`, `patches/sparsespec_adaptive.diff` (details: branch `concurrency_adaptive_sparsespec`) |
 
 Q2 drafts run where Q3 has turned sparse drafting off. Q2 drafts are checked by exact rejection sampling, so outputs keep the model's distribution. Some code comments use an older numbering (Q1 = adaptive, Q3 = log-prob reuse).
 
